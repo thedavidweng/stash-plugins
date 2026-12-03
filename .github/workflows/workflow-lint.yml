@@ -2,9 +2,8 @@ name: Workflow lint
 
 # Owner-wide jactionlint adoption: https://github.com/thedavidweng/thedavidweng/issues/17
 #
-# Standalone on purpose: the repo has no mise.toml and this job must stay
-# visible on *every* pull request, so it carries no `paths:` filter the way
-# `test.yml` does. Read-only: checkout + lint, nothing else.
+# Keep this job running on *every* pull request without `paths:` filters,
+# unlike `test.yml`, so workflow-lint status is always reported. Read-only.
 
 on:
   pull_request:
