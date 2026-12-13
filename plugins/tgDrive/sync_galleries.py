@@ -700,7 +700,7 @@ class GalleryImageSync:
                 caption_copy = os.path.join(gallery_stage_dir, display_name)
                 try:
                     try:
-                        os.link(first["local_path"], caption_copy)
+                        os.link(os.path.realpath(first["local_path"]), caption_copy)
                     except OSError:
                         shutil.copyfile(first["local_path"], caption_copy)
                     first["local_path"] = caption_copy
