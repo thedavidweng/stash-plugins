@@ -171,6 +171,12 @@ class StashClient:
                 shutil.copyfileobj(resp, f, 1024 * 1024)
             return True
         except Exception:
+            # Streaming writes incrementally: a mid-transfer failure leaves a
+            # truncated file that callers would mistake for a complete image.
+            try:
+                os.unlink(dest_path)
+            except OSError:
+                pass
             return False
 
     # ---------------------------------------------------------------- images
