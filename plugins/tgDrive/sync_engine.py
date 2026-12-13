@@ -395,8 +395,12 @@ class SyncEngine:
                     report["scenes_published"] += 1
                     report["bytes_published"] += size
                 else:
+                    row = self.ledger.get(ledger_path) or {}
                     report["scenes_failed"] += 1
-                    report["failed_details"].append({"scene_id": scene_id, "error": "upload failed"})
+                    report["failed_details"].append({
+                        "scene_id": scene_id,
+                        "error": row.get("reason") or "upload failed",
+                    })
 
                 if total_scenes > 0:
                     log.LogProgress(processed_count / total_scenes)
