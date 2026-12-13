@@ -21,12 +21,23 @@ Requires Stash >= 0.28 (exportObjects / importObjects / backupDatabase).
 """
 import json
 import os
+import shutil
 import re
 import time
 import urllib.error
 import urllib.request
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
+
+from stash_queries import (
+    BACKUP_DATABASE_MUTATION,
+    EXPORT_OBJECTS_MUTATION,
+    FIND_GALLERIES_QUERY,
+    FIND_IMAGES_QUERY,
+    FIND_JOB_QUERY,
+    FIND_SCENES_QUERY,
+    METADATA_SCAN_MUTATION,
+)
 
 # Stash version that added BackupDatabaseInput.includeBlobs.
 INCLUDE_BLOBS_MIN_VERSION = (0, 31)
@@ -43,7 +54,9 @@ def file_fingerprint(file_dict: Dict[str, Any]) -> Optional[str]:
     path without downloading anything. Files with no fingerprints yield
     None, in which case callers fall back to size comparison.
     """
-    fingerprints = file_dict.get("fingerprints") or []
+    fingerprints = file_dict.get("fingerprints")
+    if not fingerprints:
+        return None
     parts = sorted(
         f"{f.get('type')}={f.get('value')}"
         for f in fingerprints
@@ -54,11 +67,14 @@ def file_fingerprint(file_dict: Dict[str, Any]) -> Optional[str]:
     return "|".join(parts)
 
 
+_VERSION_RE = re.compile(r"v?(\d+)\.(\d+)")
+
+
 def parse_version(version: str) -> Optional[Tuple[int, int]]:
     """Parse a Stash version string like "v0.31.1-167-gb872e360" into (major, minor)."""
     if not version:
         return None
-    m = re.search(r"v?(\d+)\.(\d+)", version)
+    m = _VERSION_RE.search(version)
     if not m:
         return None
     return (int(m.group(1)), int(m.group(2)))
@@ -82,24 +98,41 @@ class StashClient:
         # GraphQL call and can take minutes on large libraries.
         self.long_timeout = long_timeout
         self._version_cache: Optional[str] = None
+        self._base_headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        if api_key:
+            self._base_headers["ApiKey"] = api_key
+        if session_cookie:
+            if isinstance(session_cookie, dict):
+                cookie_val = session_cookie.get("Value", "")
+            else:
+                cookie_val = str(session_cookie)
+            if cookie_val:
+                self._base_headers["Cookie"] = f"session={cookie_val}"
 
     # ------------------------------------------------------------------ core
 
     def _headers(self) -> Dict[str, str]:
-        headers = {
-            "Content-Type": "application/json",
-            "Accept": "application/json",
+        return dict(self._base_headers)
+
+    def _resolve_url(self, url_or_path: str) -> str:
+        if url_or_path.startswith("http://") or url_or_path.startswith("https://"):
+            return url_or_path
+        return f"{self.base_url}{url_or_path}"
+
+    def _find_paged(self, query: str, data_key: str, items_key: str, page: int, per_page: int) -> Dict[str, Any]:
+        variables = {
+            "filter": {
+                "page": page,
+                "per_page": per_page,
+                "sort": "updated_at",
+                "direction": "ASC",
+            }
         }
-        if self.api_key:
-            headers["ApiKey"] = self.api_key
-        if self.session_cookie:
-            if isinstance(self.session_cookie, dict):
-                cookie_val = self.session_cookie.get("Value", "")
-            else:
-                cookie_val = str(self.session_cookie)
-            if cookie_val:
-                headers["Cookie"] = f"session={cookie_val}"
-        return headers
+        res = self.execute(query, variables)
+        return res.get(data_key, {"count": 0, items_key: []})
 
     def _post(self, body: bytes, headers: Dict[str, str], timeout: int) -> Dict[str, Any]:
         """POST a GraphQL request and return the parsed JSON envelope."""
@@ -127,70 +160,15 @@ class StashClient:
     # ---------------------------------------------------------------- scenes
 
     def find_scenes(self, page: int = 1, per_page: int = 50) -> Dict[str, Any]:
-        q = """
-        query($filter: FindFilterType!) {
-            findScenes(filter: $filter) {
-                count
-                scenes {
-                    id
-                    title
-                    code
-                    date
-                    studio {
-                        name
-                    }
-                    performers {
-                        name
-                    }
-                    tags {
-                        name
-                    }
-                    stash_ids {
-                        endpoint
-                        stash_id
-                    }
-                    paths {
-                        screenshot
-                    }
-                    files {
-                        id
-                        path
-                        size
-                        duration
-                        width
-                        height
-                        fingerprints {
-                            type
-                            value
-                        }
-                    }
-                }
-            }
-        }
-        """
-        variables = {
-            "filter": {
-                "page": page,
-                "per_page": per_page,
-                "sort": "updated_at",
-                "direction": "ASC",
-            }
-        }
-        res = self.execute(q, variables)
-        return res.get("findScenes", {"count": 0, "scenes": []})
+        return self._find_paged(FIND_SCENES_QUERY, "findScenes", "scenes", page, per_page)
 
     def download_image(self, url_or_path: str, dest_path: str) -> bool:
         """Download a scene screenshot from the Stash server."""
-        if url_or_path.startswith("http://") or url_or_path.startswith("https://"):
-            fetch_url = url_or_path
-        else:
-            fetch_url = f"{self.base_url}{url_or_path}"
-
-        req = urllib.request.Request(fetch_url, headers=self._headers(), method="GET")
+        req = urllib.request.Request(self._resolve_url(url_or_path), headers=self._headers(), method="GET")
         os.makedirs(os.path.dirname(os.path.abspath(dest_path)), exist_ok=True)
         try:
             with urllib.request.urlopen(req, timeout=30) as resp, open(dest_path, "wb") as f:
-                f.write(resp.read())
+                shutil.copyfileobj(resp, f, 1024 * 1024)
             return True
         except Exception:
             return False
@@ -207,69 +185,7 @@ class StashClient:
         gallery are standalone. paths.image is the HTTP URL serving the
         image bytes (also for images inside zip galleries).
         """
-        q = """
-        query($filter: FindFilterType!) {
-            findImages(filter: $filter) {
-                count
-                images {
-                    id
-                    title
-                    code
-                    date
-                    studio {
-                        name
-                    }
-                    performers {
-                        name
-                    }
-                    tags {
-                        name
-                    }
-                    visual_files {
-                        ... on ImageFile {
-                            id
-                            path
-                            size
-                            width
-                            height
-                            fingerprints {
-                                type
-                                value
-                            }
-                        }
-                        ... on VideoFile {
-                            id
-                            path
-                            size
-                            duration
-                            width
-                            height
-                            fingerprints {
-                                type
-                                value
-                            }
-                        }
-                    }
-                    paths {
-                        image
-                    }
-                    galleries {
-                        id
-                    }
-                }
-            }
-        }
-        """
-        variables = {
-            "filter": {
-                "page": page,
-                "per_page": per_page,
-                "sort": "updated_at",
-                "direction": "ASC",
-            }
-        }
-        res = self.execute(q, variables)
-        return res.get("findImages", {"count": 0, "images": []})
+        return self._find_paged(FIND_IMAGES_QUERY, "findImages", "images", page, per_page)
 
     def find_galleries(self, page: int = 1, per_page: int = 50) -> Dict[str, Any]:
         """
@@ -277,51 +193,7 @@ class StashClient:
         the media unit); a gallery with only a folder is folder-based (its
         member image files are the media units).
         """
-        q = """
-        query($filter: FindFilterType!) {
-            findGalleries(filter: $filter) {
-                count
-                galleries {
-                    id
-                    title
-                    code
-                    date
-                    image_count
-                    studio {
-                        name
-                    }
-                    performers {
-                        name
-                    }
-                    tags {
-                        name
-                    }
-                    folder {
-                        path
-                    }
-                    files {
-                        id
-                        path
-                        size
-                        fingerprints {
-                            type
-                            value
-                        }
-                    }
-                }
-            }
-        }
-        """
-        variables = {
-            "filter": {
-                "page": page,
-                "per_page": per_page,
-                "sort": "updated_at",
-                "direction": "ASC",
-            }
-        }
-        res = self.execute(q, variables)
-        return res.get("findGalleries", {"count": 0, "galleries": []})
+        return self._find_paged(FIND_GALLERIES_QUERY, "findGalleries", "galleries", page, per_page)
 
     # ------------------------------------------------- system / configuration
 
@@ -384,11 +256,6 @@ class StashClient:
         the export: restore completeness depends on their objects surviving
         alongside the restored media bytes.
         """
-        q = """
-        mutation($input: ExportObjectsInput!) {
-            exportObjects(input: $input)
-        }
-        """
         variables = {
             "input": {
                 "scenes": {"all": True},
@@ -401,7 +268,7 @@ class StashClient:
                 "includeDependencies": include_dependencies,
             }
         }
-        res = self.execute(q, variables, timeout=timeout or self.long_timeout)
+        res = self.execute(EXPORT_OBJECTS_MUTATION, variables, timeout=timeout or self.long_timeout)
         return res.get("exportObjects")
 
     def backup_database(self, include_blobs: bool = False, timeout: Optional[int] = None) -> Optional[str]:
@@ -409,15 +276,10 @@ class StashClient:
         Ask Stash to produce a consistent database snapshot and return the
         download URL. includeBlobs is only sent when the server supports it.
         """
-        q = """
-        mutation($input: BackupDatabaseInput!) {
-            backupDatabase(input: $input)
-        }
-        """
         input_obj: Dict[str, Any] = {"download": True}
         if include_blobs and self.supports_include_blobs():
             input_obj["includeBlobs"] = True
-        res = self.execute(q, {"input": input_obj}, timeout=timeout or self.long_timeout)
+        res = self.execute(BACKUP_DATABASE_MUTATION, {"input": input_obj}, timeout=timeout or self.long_timeout)
         return res.get("backupDatabase")
 
     def download_file(self, url: str, dest_path: str, timeout: Optional[int] = None) -> str:
@@ -428,17 +290,11 @@ class StashClient:
         Stash serves these from its download store and deletes them shortly
         after the first fetch, so failures are not retried here.
         """
-        if url.startswith("/"):
-            url = f"{self.base_url}{url}"
-        req = urllib.request.Request(url, headers=self._headers(), method="GET")
+        req = urllib.request.Request(self._resolve_url(url), headers=self._headers(), method="GET")
         os.makedirs(os.path.dirname(os.path.abspath(dest_path)), exist_ok=True)
         try:
             with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp, open(dest_path, "wb") as f:
-                while True:
-                    chunk = resp.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    f.write(chunk)
+                shutil.copyfileobj(resp, f, 1024 * 1024)
         except Exception as e:
             raise RuntimeError(f"failed to download {url}: {e}") from e
         return dest_path
@@ -470,33 +326,41 @@ class StashClient:
 
         boundary = "----tgDriveBoundary" + uuid.uuid4().hex
         crlf = b"\r\n"
-        parts: List[bytes] = []
 
-        def add_field(name: str, value: bytes) -> None:
-            parts.append(f"--{boundary}".encode())
-            parts.append(f'Content-Disposition: form-data; name="{name}"'.encode())
-            parts.append(b"")
-            parts.append(value)
+        def field_blob(name: str, value: bytes) -> bytes:
+            return crlf.join([
+                f"--{boundary}".encode(),
+                f'Content-Disposition: form-data; name="{name}"'.encode(),
+                b"",
+                value,
+            ])
 
-        add_field("operations", json.dumps(operations).encode())
-        add_field("map", json.dumps(files_map).encode())
-        # file field
-        parts.append(f"--{boundary}".encode())
-        parts.append(
-            f'Content-Disposition: form-data; name="0"; filename="{os.path.basename(file_path)}"'.encode()
-        )
-        parts.append(b"Content-Type: application/zip")
-        parts.append(b"")
+        # Single pre-sized buffer: prefix + file bytes + closing boundary.
+        # Layout mirrors crlf.join(parts) of the old list-of-parts builder
+        # exactly, so the wire format is byte-identical.
+        prefix = crlf.join([
+            field_blob("operations", json.dumps(operations).encode()),
+            field_blob("map", json.dumps(files_map).encode()),
+            f"--{boundary}".encode(),
+            f'Content-Disposition: form-data; name="0"; filename="{os.path.basename(file_path)}"'.encode(),
+            b"Content-Type: application/zip",
+            b"",
+            b"",
+        ])
+        suffix = crlf + f"--{boundary}--".encode()
+
+        file_size = os.path.getsize(file_path)
+        buf = bytearray(len(prefix) + file_size + len(suffix))
+        buf[:len(prefix)] = prefix
+        buf[len(prefix) + file_size:] = suffix
         with open(file_path, "rb") as f:
-            parts.append(f.read())
-        # closing boundary
-        parts.append(f"--{boundary}--".encode())
+            f.readinto(memoryview(buf)[len(prefix):len(prefix) + file_size])
 
         headers = self._headers()
         headers["Content-Type"] = f"multipart/form-data; boundary={boundary}"
 
         data = self._parse_graphql(
-            self._post(crlf.join(parts), headers, timeout or self.long_timeout)
+            self._post(buf, headers, timeout or self.long_timeout)
         )
 
         job_id = data.get("importObjects")
@@ -506,30 +370,14 @@ class StashClient:
 
     def trigger_scan(self, paths: Optional[List[str]] = None) -> str:
         """Start a Stash library scan and return the job ID."""
-        q = """
-        mutation($input: ScanMetadataInput!) {
-            metadataScan(input: $input)
-        }
-        """
-        res = self.execute(q, {"input": {"paths": paths or []}})
+        res = self.execute(METADATA_SCAN_MUTATION, {"input": {"paths": paths or []}})
         job_id = res.get("metadataScan")
         if not job_id:
             raise RuntimeError("Stash did not return a scan job ID")
         return str(job_id)
 
     def get_job(self, job_id: str) -> Optional[Dict[str, Any]]:
-        q = """
-        query($id: FindJobInput!) {
-            findJob(input: $id) {
-                id
-                status
-                description
-                progress
-                error
-            }
-        }
-        """
-        res = self.execute(q, {"id": {"id": str(job_id)}})
+        res = self.execute(FIND_JOB_QUERY, {"id": {"id": str(job_id)}})
         return res.get("findJob")
 
     def wait_for_job(

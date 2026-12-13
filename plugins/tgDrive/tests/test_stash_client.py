@@ -293,5 +293,109 @@ class TestFileFingerprint(unittest.TestCase):
         self.assertIsNone(file_fingerprint({"fingerprints": [{"type": "md5"}]}))
 
 
+class TestDownloadImageChunked(TempPathMixin, unittest.TestCase):
+    def test_download_image_streams_chunks(self):
+        client = StashClient(base_url="http://stash:9999")
+        payload = os.urandom(3 * 1024 * 1024 + 7)
+
+        class ChunkedResponse:
+            def __init__(self, data):
+                self._data = data
+                self._pos = 0
+
+            def read(self, n=-1):
+                if self._pos >= len(self._data):
+                    return b""
+                size = len(self._data) - self._pos if not n or n < 0 else min(n, len(self._data) - self._pos)
+                chunk = self._data[self._pos:self._pos + size]
+                self._pos += len(chunk)
+                return chunk
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        dest = self._temp_path("shot.jpg")
+        with patch("urllib.request.urlopen", return_value=ChunkedResponse(payload)):
+            self.assertTrue(client.download_image("/scenes/1/screenshot", dest))
+        with open(dest, "rb") as f:
+            self.assertEqual(f.read(), payload)
+
+    def test_download_image_failure_returns_false(self):
+        client = StashClient(base_url="http://stash:9999")
+        dest = self._temp_path("shot.jpg")
+        with patch("urllib.request.urlopen", side_effect=OSError("down")):
+            self.assertFalse(client.download_image("/x", dest))
+
+
+class TestFileFingerprintFastPath(unittest.TestCase):
+    def test_missing_key_returns_none_without_work(self):
+        from stash_client import file_fingerprint
+
+        self.assertIsNone(file_fingerprint({"path": "/x"}))
+        self.assertIsNone(file_fingerprint({"fingerprints": None}))
+
+    def test_single_fingerprint(self):
+        from stash_client import file_fingerprint
+
+        self.assertEqual(
+            file_fingerprint({"fingerprints": [{"type": "md5", "value": "abc"}]}),
+            "md5=abc",
+        )
+
+
+class TestImportObjectsByteExactness(TempPathMixin, unittest.TestCase):
+    def test_multipart_wire_bytes_exact(self):
+        client = StashClient(base_url="http://localhost:9999")
+        file_bytes = bytes(range(256)) * 40
+        tmp = self._temp_path("export.zip")
+        with open(tmp, "wb") as f:
+            f.write(file_bytes)
+
+        req_holder = {}
+
+        def fake_urlopen(req, timeout=None):
+            req_holder["req"] = req
+            return FakeResponse(json.dumps({"data": {"importObjects": "5"}}).encode())
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            client.import_objects(tmp)
+
+        body = req_holder["req"].data
+        content_type = req_holder["req"].headers.get("Content-type")
+        boundary = content_type.split("boundary=")[1].encode()
+        crlf = b"\r\n"
+
+        # Rebuild the expected body independently and compare byte-for-byte.
+        query = (
+            "mutation($file: Upload!) {"
+            " importObjects(input: {file: $file,"
+            " duplicateBehaviour: OVERWRITE,"
+            " missingRefBehaviour: CREATE})"
+            " }"
+        )
+        operations = json.dumps({"query": query, "variables": {"file": None}}).encode()
+        files_map = json.dumps({"0": ["variables.file"]}).encode()
+        expected = crlf.join([
+            b"--" + boundary,
+            b'Content-Disposition: form-data; name="operations"',
+            b"",
+            operations,
+            b"--" + boundary,
+            b'Content-Disposition: form-data; name="map"',
+            b"",
+            files_map,
+            b"--" + boundary,
+            b'Content-Disposition: form-data; name="0"; filename="export.zip"',
+            b"Content-Type: application/zip",
+            b"",
+            file_bytes,
+            b"--" + boundary + b"--",
+        ])
+        self.assertEqual(body, expected)
+
+
 if __name__ == "__main__":
     unittest.main()
