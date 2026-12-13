@@ -93,6 +93,28 @@ class TestTDResolver(unittest.TestCase):
         self.assertEqual(result.path, binary)
         self.assertEqual(result.source, "plugin directory")
 
+    def test_rejects_tarball_member_escaping_runtime_dir(self):
+        archive = os.path.join(self.temp_dir, "td_linux_x86_64.tar.gz")
+        binary = os.path.join(self.temp_dir, "payload")
+        with open(binary, "wb") as handle:
+            handle.write(b"binary")
+        with tarfile.open(archive, "w:gz") as bundle:
+            bundle.add(binary, arcname="../td")
+
+        with self.assertRaises(ValueError):
+            resolve_td_path(archive, self.temp_dir)
+
+    def test_rejects_tarball_symlink_executable(self):
+        archive = os.path.join(self.temp_dir, "td_linux_x86_64.tar.gz")
+        with tarfile.open(archive, "w:gz") as bundle:
+            member = tarfile.TarInfo("td")
+            member.type = tarfile.SYMTYPE
+            member.linkname = "/tmp/td"
+            bundle.addfile(member)
+
+        with self.assertRaises(ValueError):
+            resolve_td_path(archive, self.temp_dir)
+
     def test_rejects_missing_configured_path(self):
         missing = os.path.join(self.temp_dir, "missing.tgz")
 

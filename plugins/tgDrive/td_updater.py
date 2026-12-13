@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 import platform
-import shutil
 import stat
 import subprocess
 import tempfile
@@ -124,18 +123,8 @@ def install_td_core(plugin_dir: str, version: str = "latest") -> Dict[str, str]:
         archive_path = os.path.join(staging, asset)
         with open(archive_path, "wb") as handle:
             handle.write(archive)
-        extracted_dir = os.path.join(staging, "extracted")
-        extracted = extract_td_archive(archive_path, extracted_dir)
-
         target_dir = os.path.join(plugin_dir, "bin")
-        os.makedirs(target_dir, exist_ok=True)
-        target_name = "td.exe" if os.name == "nt" else "td"
-        temporary_target = os.path.join(target_dir, f".{target_name}.new")
-        final_target = os.path.join(target_dir, target_name)
-        shutil.copyfile(extracted, temporary_target)
-        if os.name != "nt":
-            os.chmod(temporary_target, 0o755)
-        os.replace(temporary_target, final_target)
+        final_target = extract_td_archive(archive_path, target_dir)
 
     version_data = _verify_binary(final_target)
     return {
