@@ -1428,3 +1428,62 @@ class TestContentChange(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPublishedCache(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "test_ledger.sqlite")
+        self.ledger = Ledger(self.db_path)
+        self.mock_stash = MagicMock()
+        self.mock_td = MagicMock()
+        self.mock_stash.find_images.return_value = {"count": 0, "images": []}
+        self.mock_stash.find_galleries.return_value = {"count": 0, "galleries": []}
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def test_incremental_noop_uses_cache_without_per_item_ledger_get(self):
+        """A no-op second run must consult the in-run published cache
+        instead of hitting ledger.get() once per item."""
+        path = os.path.join(self.temp_dir, "scene.mp4")
+        with open(path, "wb") as f:
+            f.write(b"x" * 128)
+        scene = {
+            "id": "1",
+            "title": "Cached",
+            "files": [{"id": 11, "path": path, "size": 128, "duration": 60}],
+        }
+        self.mock_stash.find_scenes.side_effect = [
+            {"count": 1, "scenes": [scene]},
+            {"count": 1, "scenes": []},
+        ]
+        self.mock_stash.download_image.return_value = False
+        self.mock_td.upload_file.return_value = {"message_id": 5, "hash": "blake3:x"}
+        settings = base_settings(
+            backup_metadata=False, backup_database=False, backup_config=False,
+            backup_images=False, backup_galleries=False,
+        )
+        engine = SyncEngine(
+            stash=self.mock_stash, td=self.mock_td,
+            ledger=self.ledger, settings=settings, dry_run=False,
+        )
+        engine.run_backup()
+        self.assertEqual(self.ledger.get(path)["status"], "published")
+
+        # Second run: identical library, nothing left to upload.
+        self.mock_stash.find_scenes.side_effect = [
+            {"count": 1, "scenes": [scene]},
+            {"count": 1, "scenes": []},
+        ]
+        self.mock_td.upload_file.reset_mock()
+        engine2 = SyncEngine(
+            stash=self.mock_stash, td=self.mock_td,
+            ledger=self.ledger, settings=settings, dry_run=False,
+        )
+        with patch.object(self.ledger, "get", wraps=self.ledger.get) as spy_get:
+            report = engine2.run_backup()
+        self.assertEqual(report["scenes_published"], 1)
+        self.assertEqual(self.mock_td.upload_file.call_count, 0)
+        spy_get.assert_not_called()
