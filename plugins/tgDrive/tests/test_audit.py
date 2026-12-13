@@ -317,6 +317,19 @@ class TestAdoptBackfill(unittest.TestCase):
         self.assertEqual(row["blake3"], "blake3:abc")
         self.assertEqual(row["remote_path"], "/adopted/legacy.mp4")
 
+    def test_backfill_skips_listing_directories_with_only_existing_rows(self):
+        self._publish("/adopted/legacy.mp4", kind="image:archive")
+        self.mock_td.tree.return_value = [
+            {"type": "dir", "name": "adopted", "path": "/adopted", "children": [
+                {"type": "file", "name": "legacy.mp4", "path": "/adopted/legacy.mp4"},
+            ]},
+        ]
+
+        result = backfill_adopted_library(self.mock_td, self.ledger, "/adopted")
+
+        self.assertEqual(result["rows_added"], 0)
+        self.mock_td.list_dir.assert_not_called()
+
     def test_backfill_never_overwrites_existing_rows(self):
         self._publish("/adopted/legacy.mp4", kind="image:archive", blake3="blake3:old")
         self.mock_td.tree.return_value = [

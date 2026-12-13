@@ -28,7 +28,7 @@ Two more report-only helpers live here:
   audit and coverage math see them (adopt itself moves no bytes).
 """
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 import log
 from ledger import Ledger
@@ -102,24 +102,21 @@ def run_deletion_check(stash: StashClient, ledger: Ledger) -> Dict[str, Any]:
         "checked": {"scene": 0, "image": 0, "gallery": 0},
         "errors": [],
     }
-    try:
-        scene_paths = set(_paged_paths(stash.find_scenes, "scenes"))
-        report["checked"]["scene"] = len(scene_paths)
-    except Exception as e:
-        report["errors"].append(f"findScenes: {e}")
-        scene_paths = set()
-    try:
-        image_paths = set(_paged_paths(stash.find_images, "images"))
-        report["checked"]["image"] = len(image_paths)
-    except Exception as e:
-        report["errors"].append(f"findImages: {e}")
-        image_paths = set()
-    try:
-        gallery_paths = {os.path.normpath(p) for p in _paged_paths(stash.find_galleries, "galleries")}
-        report["checked"]["gallery"] = len(gallery_paths)
-    except Exception as e:
-        report["errors"].append(f"findGalleries: {e}")
-        gallery_paths = set()
+    path_sets = {}
+    for kind, fetch, items_key, label in (
+        ("scene", stash.find_scenes, "scenes", "findScenes"),
+        ("image", stash.find_images, "images", "findImages"),
+        ("gallery", stash.find_galleries, "galleries", "findGalleries"),
+    ):
+        try:
+            path_sets[kind] = set(_paged_paths(fetch, items_key))
+            report["checked"][kind] = len(path_sets[kind])
+        except Exception as e:
+            report["errors"].append(f"{label}: {e}")
+            path_sets[kind] = set()
+    scene_paths = path_sets["scene"]
+    image_paths = path_sets["image"]
+    gallery_paths = path_sets["gallery"]
 
     if report["errors"]:
         report["status"] = "partial"
@@ -149,26 +146,22 @@ def backfill_adopted_library(
     """
     remote_root = remote_root.rstrip("/") or "/"
     nodes = td.tree(remote_root, depth=256)
-    remote_files: Dict[str, str] = {}
+    remote_files: set[str] = set()
     _flatten_tree(nodes, remote_files)
 
-    by_dir: Dict[str, List[Dict[str, Any]]] = {}
-    for path in remote_files:
-        directory = path.rsplit("/", 1)[0] or "/"
-        by_dir.setdefault(directory, []).append(path)
+    existing_paths = {row["canonical_path"] for row in ledger.all_items()}
+    new_paths = [path for path in remote_files if path not in existing_paths]
+    by_dir = _group_by_dir(new_paths)
 
     added: List[str] = []
     for directory, paths in sorted(by_dir.items()):
         try:
-            entries = td.list_dir(directory)
+            remote_by_path = _list_remote_files(td, directory)
         except TDError as e:
             log.LogWarning(f"adopt backfill: could not list {directory}: {e}")
             continue
-        remote_by_path = {e.get("path"): e for e in entries if e.get("type") == "file"}
         for path in sorted(paths):
             entry = remote_by_path.get(path) or {}
-            if ledger.get(path) is not None:
-                continue
             ledger.record_success(
                 canonical_path=path,
                 kind="adopted:archive",
@@ -182,13 +175,29 @@ def backfill_adopted_library(
     return {"rows_added": len(added), "paths": added[:SAMPLE_LIMIT]}
 
 
-def _flatten_tree(nodes: List[Dict[str, Any]], files: Dict[str, str]) -> None:
+def _flatten_tree(nodes: List[Dict[str, Any]], files: set[str]) -> None:
     for node in nodes or []:
         if node.get("type") == "file":
             path = node.get("path")
             if path:
-                files[path] = path
+                files.add(path)
         _flatten_tree(node.get("children") or [], files)
+
+
+def _group_by_dir(paths: Iterable[str]) -> Dict[str, List[str]]:
+    by_dir: Dict[str, List[str]] = {}
+    for path in paths:
+        directory = path.rsplit("/", 1)[0] or "/"
+        by_dir.setdefault(directory, []).append(path)
+    return by_dir
+
+
+def _list_remote_files(td: TDClient, directory: str) -> Dict[str, Dict[str, Any]]:
+    return {
+        entry.get("path"): entry
+        for entry in td.list_dir(directory)
+        if entry.get("type") == "file"
+    }
 
 
 def _sample(items: List[str]) -> Dict[str, Any]:
@@ -210,7 +219,7 @@ def run_remote_audit(td: TDClient, ledger: Ledger) -> Dict[str, Any]:
         log.LogWarning(f"Remote audit could not read the drive tree: {e}")
         return {"status": "local_only", "error": str(e), "errors": [str(e)]}
 
-    remote_files: Dict[str, str] = {}
+    remote_files: set[str] = set()
     _flatten_tree(nodes, remote_files)
 
     missing_remote: List[str] = []
@@ -225,15 +234,14 @@ def run_remote_audit(td: TDClient, ledger: Ledger) -> Dict[str, Any]:
     # 2. Group published rows by remote directory and read hashes with ls
     # (tree entries carry paths only; ls file entries always carry hash).
     rows = ledger.all_items(status="published")
-    by_dir: Dict[str, List[Dict[str, Any]]] = {}
     ledger_paths = set()
+    rows_by_remote: Dict[str, List[Dict[str, Any]]] = {}
     for row in rows:
         remote_path = row.get("remote_path")
         canonical = row.get("canonical_path") or ""
         if remote_path:
             ledger_paths.add(remote_path)
-            directory = remote_path.rsplit("/", 1)[0] or "/"
-            by_dir.setdefault(directory, []).append({**row, "_remote": remote_path})
+            rows_by_remote.setdefault(remote_path, []).append({**row, "_remote": remote_path})
         elif canonical.startswith("browse:"):
             # Legacy browse rows predate recorded remote paths; their
             # display-name remote slot cannot be reconstructed from the
@@ -242,19 +250,23 @@ def run_remote_audit(td: TDClient, ledger: Ledger) -> Dict[str, Any]:
         else:
             # Archive and artifact rows mirror their remote path exactly.
             ledger_paths.add(canonical)
-            directory = canonical.rsplit("/", 1)[0] or "/"
-            by_dir.setdefault(directory, []).append({**row, "_remote": canonical})
+            rows_by_remote.setdefault(canonical, []).append({**row, "_remote": canonical})
 
-    for directory, dir_rows in sorted(by_dir.items()):
+    by_dir = _group_by_dir(ledger_paths)
+    for directory, dir_paths in sorted(by_dir.items()):
+        dir_rows = [
+            row
+            for path in sorted(dir_paths)
+            for row in rows_by_remote.get(path, [])
+        ]
         try:
-            entries = td.list_dir(directory)
+            remote_by_path = _list_remote_files(td, directory)
         except TDNotFoundError:
             missing_remote.extend(row["_remote"] for row in dir_rows)
             continue
         except TDError as e:
             errors.append(f"ls {directory}: {e}")
             continue
-        remote_by_path = {e.get("path"): e for e in entries if e.get("type") == "file"}
         for row in dir_rows:
             entry = remote_by_path.get(row["_remote"])
             if entry is None:

@@ -12,7 +12,7 @@ import tarfile
 import tempfile
 import zipfile
 from dataclasses import dataclass
-from typing import Iterable, Optional
+from typing import Optional
 
 
 @dataclass(frozen=True)
@@ -44,82 +44,87 @@ def _safe_member_path(root: str, name: str) -> str:
     return destination
 
 
-def _archive_member_names(archive_path: str) -> Iterable[str]:
-    names = _acceptable_executable_names()
-    if archive_path.lower().endswith((".tar.gz", ".tgz")):
-        with tarfile.open(archive_path, "r:*") as bundle:
-            for member in bundle.getmembers():
-                if member.isfile() and os.path.basename(member.name) in names:
-                    yield member.name
-        return
-
-    with zipfile.ZipFile(archive_path) as bundle:
-        for member in bundle.infolist():
-            if not member.is_dir() and os.path.basename(member.filename) in names:
-                yield member.filename
-
-
 def extract_td_archive(archive_path: str, runtime_dir: str) -> str:
     """Extract the td executable from a release archive into runtime_dir.
 
     Returns the installed executable path. Rejects unsafe member paths and
-    symlink members; installs atomically (staged copy + os.replace).
+    link members; installs atomically with os.replace.
     """
     os.makedirs(runtime_dir, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="td-extract-", dir=runtime_dir) as staging:
-        members = list(_archive_member_names(archive_path))
-        if not members:
-            raise ValueError(
-                f"release archive does not contain td or td.exe: {archive_path}"
-            )
-        preferred = _executable_name()
-        member = next(
-            (candidate for candidate in members if os.path.basename(candidate) == preferred),
-            members[0],
-        )
-        executable = os.path.basename(member)
-        staged_path = _safe_member_path(staging, member)
+    names = _acceptable_executable_names()
+    preferred = _executable_name()
+    executable = preferred
+    fd, temporary = tempfile.mkstemp(
+        prefix=f".{preferred}.",
+        suffix=".new",
+        dir=runtime_dir,
+    )
+    try:
+        with os.fdopen(fd, "wb") as output:
+            fd = -1
+            if archive_path.lower().endswith((".tar.gz", ".tgz")):
+                with tarfile.open(archive_path, "r|*") as bundle:
+                    chosen = None
+                    for member in bundle:
+                        basename = os.path.basename(member.name)
+                        if basename not in names or not (
+                            member.isfile() or member.issym() or member.islnk()
+                        ):
+                            continue
+                        _safe_member_path(runtime_dir, member.name)
+                        if member.issym() or member.islnk():
+                            raise ValueError("release archive contains a symbolic link")
+                        if chosen is not None and basename != preferred:
+                            continue
+                        extracted = bundle.extractfile(member)
+                        if extracted is None:
+                            raise ValueError("could not read td from release archive")
+                        output.seek(0)
+                        output.truncate()
+                        shutil.copyfileobj(extracted, output)
+                        chosen = member
+                        if basename == preferred:
+                            break
+                    if chosen is None:
+                        raise ValueError(
+                            f"release archive does not contain td or td.exe: {archive_path}"
+                        )
+                    executable = os.path.basename(chosen.name)
+            else:
+                with zipfile.ZipFile(archive_path) as bundle:
+                    members = [
+                        member
+                        for member in bundle.infolist()
+                        if not member.is_dir() and os.path.basename(member.filename) in names
+                    ]
+                    if not members:
+                        raise ValueError(
+                            f"release archive does not contain td or td.exe: {archive_path}"
+                        )
+                    info = next(
+                        (member for member in members if os.path.basename(member.filename) == preferred),
+                        members[0],
+                    )
+                    _safe_member_path(runtime_dir, info.filename)
+                    mode = (info.external_attr >> 16) & 0o170000
+                    if mode == stat.S_IFLNK:
+                        raise ValueError("release archive contains a symbolic link")
+                    executable = os.path.basename(info.filename)
+                    with bundle.open(info) as source:
+                        shutil.copyfileobj(source, output)
 
-        if archive_path.lower().endswith((".tar.gz", ".tgz")):
-            with tarfile.open(archive_path, "r:*") as bundle:
-                info = bundle.getmember(member)
-                if info.issym() or info.islnk():
-                    raise ValueError("release archive contains a symbolic link")
-                extracted = bundle.extractfile(info)
-                if extracted is None:
-                    raise ValueError("could not read td from release archive")
-                os.makedirs(os.path.dirname(staged_path), exist_ok=True)
-                with open(staged_path, "wb") as output:
-                    shutil.copyfileobj(extracted, output)
-        else:
-            with zipfile.ZipFile(archive_path) as bundle:
-                info = bundle.getinfo(member)
-                # Zip files can encode symlinks in Unix permission bits.
-                mode = (info.external_attr >> 16) & 0o170000
-                if mode == stat.S_IFLNK:
-                    raise ValueError("release archive contains a symbolic link")
-                os.makedirs(os.path.dirname(staged_path), exist_ok=True)
-                with bundle.open(info) as source, open(staged_path, "wb") as output:
-                    shutil.copyfileobj(source, output)
-
+        if os.name != "nt":
+            os.chmod(temporary, 0o755)
         installed = os.path.join(runtime_dir, executable)
-        fd, temporary = tempfile.mkstemp(
-            prefix=f".{executable}.",
-            suffix=".new",
-            dir=runtime_dir,
-        )
-        os.close(fd)
+        os.replace(temporary, installed)
+        return installed
+    finally:
+        if fd >= 0:
+            os.close(fd)
         try:
-            shutil.copyfile(staged_path, temporary)
-            if os.name != "nt":
-                os.chmod(temporary, 0o755)
-            os.replace(temporary, installed)
-            return installed
-        finally:
-            try:
-                os.unlink(temporary)
-            except FileNotFoundError:
-                pass
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
 
 
 def _resolve_configured(path: str, runtime_dir: str) -> TDResolution:
@@ -163,7 +168,7 @@ def resolve_td_path(
     archive_names = sorted(
         name
         for name in os.listdir(plugin_dir)
-        if name.lower().endswith((".tar.gz", ".tgz", ".zip"))
+        if _is_archive(name)
         and ("td" in name.lower() or "tg-drive" in name.lower())
     )
     if archive_names:
