@@ -39,7 +39,7 @@ jobs:
     permissions:
       pages: write
       id-token: write
-    timeout-minutes: 60
+    timeout-minutes: 10
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}main/index.yml
